@@ -461,6 +461,18 @@ reproposé la fois suivante). **Ne pas enregistrer** abandonne la sortie,
 Strava / Nolio ; avec un autre format, une copie .fit est gardée dans le
 dossier des sorties du profil pour l'envoi.
 
+**Enregistrer sans les pauses** (proposé seulement si la sortie contient une
+pause) : sur une sortie sans GPS, Strava compte la pause comme du temps de
+déplacement, même si le .fit la marque. Ce bouton enregistre la sortie telle
+quelle et, à côté, une version .fit sans les pauses (nom suivi de
+`_sans-pauses`) : l'heure des mesures qui suivent une pause recule de la durée
+de la pause, rien d'autre ne change (chrono, distance, puissance, NP, TSS).
+C'est cette version que reçoit Strava ; Nolio reçoit la sortie telle quelle.
+Sur Strava, temps écoulé et temps de déplacement valent alors le temps de
+pédalage, mais la pause n'y apparaît plus : un effort coupé par une pause y
+compte comme un seul effort dans les meilleures puissances. **Enregistrer**
+garde le comportement habituel (un seul fichier, envoyé partout).
+
 Elle est aussi enregistrée d'elle-même, en .fit dans le dossier des sorties :
 
 - en changeant de séance, avec **Recommencer** / **Remettre à zéro**, ou en

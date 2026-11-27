@@ -61,6 +61,60 @@ def test_pause_stops_timer_and_distance():
     assert events == [("timer", "start"), ("timer", "stop"), ("timer", "start"), ("timer", "stop_all")]
 
 
+def paused_ride():
+    """45 min à 200 W, 10 min 49 s de pause, 45 min à 200 W ; chronomètre arrêté pendant la pause."""
+    first = [ActivityPoint(T0 + i, 200, 90, 140, 36.0, lap=0, timer_s=i + 1) for i in range(2700)]
+    resume = T0 + 2699 + 649  # 649 s entre la dernière mesure avant l'arrêt et la reprise
+    second = [ActivityPoint(resume + i, 200, 90, 140, 36.0, lap=1, timer_s=2701 + i) for i in range(2700)]
+    return first + second
+
+
+def test_without_pauses_removes_the_pause_but_keeps_the_ride():
+    """Strava compte la pause d'une sortie sans GPS comme du déplacement : la version sans pause
+    a un temps écoulé égal au temps de pédalage ; chronomètre, distance, puissance, NP, TSS, tours
+    et heure de départ ne changent pas.
+
+    Exemple chiffré : 5400 mesures, pause de 649 s entre deux mesures (648 s de chronomètre arrêté).
+    Avant : écoulé 6048 s, chronomètre 5400 s. Après : écoulé 5400 s, chronomètre 5400 s."""
+    from home_trainer.formats.fit_activity import has_pauses, without_pauses
+    points = paused_ride()
+    flat = without_pauses(points)
+    assert has_pauses(points) and not has_pauses(flat)
+    assert flat[2699].at == T0 + 2699 and flat[2700].at == T0 + 2700  # la reprise suit d'une seconde
+    assert [p.timer_s for p in flat] == [p.timer_s for p in points]
+    before = decode(encode_activity(points, ftp=250))["session_mesgs"][0]
+    after_m = decode(encode_activity(flat, ftp=250))
+    after = after_m["session_mesgs"][0]
+    assert (before["total_elapsed_time"], before["total_timer_time"]) == (6048, 5400)
+    assert (after["total_elapsed_time"], after["total_timer_time"]) == (5400, 5400)
+    for key in ("total_distance", "avg_power", "normalized_power", "training_stress_score",
+                "intensity_factor", "start_time", "avg_heart_rate"):
+        assert after[key] == before[key], key
+    assert after["total_distance"] == pytest.approx(54000, abs=1)  # 10 m/s pendant 5400 s
+    assert [e["event_type"] for e in after_m["event_mesgs"]] == ["start", "stop_all"]
+    assert [(lap["total_elapsed_time"], lap["total_timer_time"]) for lap in after_m["lap_mesgs"]] == [
+        (2700, 2700), (2700, 2700)]
+    assert without_pauses(ride()) == ride()  # sans pause, rien ne change
+
+
+def test_without_pauses_without_ride_timer():
+    """Sans chronomètre (`timer_s`), un trou de plus de 5 s est une pause : la mesure qui suit
+    est placée une seconde après la précédente."""
+    from home_trainer.formats.fit_activity import without_pauses
+    flat = without_pauses(ride(60) + ride(60, start=T0 + 600))
+    assert [p.at for p in flat] == [T0 + i for i in range(120)]
+    session = decode(encode_activity(flat))["session_mesgs"][0]
+    assert session["total_elapsed_time"] == session["total_timer_time"] == 120
+
+
+def test_sensor_gap_is_not_a_pause_to_remove():
+    """Capteur muet pendant que le chronomètre tourne : ce n'est pas une pause, l'heure reste."""
+    from home_trainer.formats.fit_activity import has_pauses, without_pauses
+    points = [ActivityPoint(T0 + i, 200, timer_s=i + 1) for i in range(60)]
+    points += [ActivityPoint(T0 + 80 + i, 200, timer_s=81 + i) for i in range(60)]
+    assert not has_pauses(points) and without_pauses(points) == points
+
+
 def test_one_lap_per_brick_and_grade():
     points = ride(30, lap=0) + ride(30, start=T0 + 30, lap=1, grade_pct=-2.5)
     m = decode(encode_activity(points))
@@ -225,6 +279,51 @@ def test_outbox_sends_pending_and_retries_failures(book, outbox):
     send_pending(outbox, book, FakeHttp((202, {})))
     assert outbox.pending(["strava", "nolio"]) == []
     assert AccountBook.load(book.path)["nolio"].connected  # comptes enregistrés
+
+
+def test_strava_gets_the_version_without_pauses_and_nolio_the_ride(book, outbox):
+    """« Enregistrer sans les pauses » : une version sans pause à côté du .fit, envoyée à Strava
+    seulement ; une seule sortie dans la file (pas de doublon vers Nolio)."""
+    connected(book, "strava")
+    connected(book, "nolio")
+    path = outbox.add(paused_ride(), "Endurance", strava_without_pauses=True)
+    variant = path.with_name(path.stem + "_sans-pauses.fit")
+    assert variant.exists() and list(outbox.entries()) == [path.name]
+    assert outbox.entries()[path.name]["files"] == {"strava": variant.name}
+    assert outbox.pending(["strava", "nolio"]) == [(path.name, "strava"), (path.name, "nolio")]
+    http = FakeHttp((201, {"id": 1, "activity_id": 5}), (202, {}))
+    reports = send_pending(outbox, book, http)
+    assert [(r.file, r.service, r.ok) for r in reports] == [(path.name, "strava", True), (path.name, "nolio", True)]
+    strava_body, nolio_body = http.calls[0][3], http.calls[1][3]
+    assert variant.read_bytes() in strava_body and path.read_bytes() not in strava_body
+    assert base64.b64decode(json.loads(nolio_body)["data"]) == path.read_bytes()
+    elapsed = decode(variant.read_bytes())["session_mesgs"][0]["total_elapsed_time"]
+    assert elapsed == 5400 and decode(path.read_bytes())["session_mesgs"][0]["total_elapsed_time"] == 6048
+
+
+def test_version_without_pauses_follows_the_chosen_folder(outbox, tmp_path):
+    dest = tmp_path / "ailleurs" / "Ma sortie.fit"
+    path = outbox.add(paused_ride(), "Endurance", dest=dest, strava_without_pauses=True)
+    variant = dest.with_name("Ma sortie_sans-pauses.fit")
+    assert variant.exists() and outbox.file_for(str(path), "strava") == variant.absolute()
+    assert outbox.file_for(str(path), "nolio") == path
+
+
+def test_no_version_without_pauses_for_a_ride_without_pause(outbox):
+    path = outbox.add(ride(), "Sweet spot", strava_without_pauses=True)
+    assert [f.name for f in outbox.dir.glob("*.fit")] == [path.name]
+    assert "files" not in outbox.entries()[path.name]
+    assert outbox.file_for(path.name, "strava") == path
+
+
+def test_old_or_invalid_queue_entry_sends_the_ride_file(outbox):
+    """`envois.json` d'une version précédente (sans `files`) ou champ invalide : le fichier de la sortie."""
+    path = outbox.add(ride(), "Sweet spot")
+    for files in (None, "x", {"strava": 3}, {"strava": ""}, ["strava"]):
+        data = json.loads((outbox.dir / "envois.json").read_text(encoding="utf-8"))
+        data[path.name]["files"] = files
+        (outbox.dir / "envois.json").write_text(json.dumps(data), encoding="utf-8")
+        assert outbox.file_for(path.name, "strava") == path, files
 
 
 def test_rejected_file_does_not_block_the_next_ones(book, outbox):

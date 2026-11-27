@@ -251,6 +251,53 @@ def test_export_dialog_fields(app, tmp_path):
     assert clean_name("a/b?.fit") == "a-b-"
 
 
+def test_export_dialog_offers_saving_without_pauses_only_after_a_pause(app, tmp_path):
+    plain = RideExportDialog(RideExport(tmp_path, "sortie"), "Sortie")
+    assert plain.no_pause_button is None and "sans les pauses" not in plain.hint.text()
+    dialog = RideExportDialog(RideExport(tmp_path, "sortie"), "Sortie", has_pauses=True)
+    assert "sans les pauses" in dialog.hint.text()
+    dialog.no_pause_button.click()
+    assert dialog.choice == RideExport(tmp_path, "sortie", "fit", strava_without_pauses=True)
+    dialog = RideExportDialog(RideExport(tmp_path, "sortie"), "Sortie", has_pauses=True)
+    dialog.save_button.click()  # « Enregistrer » habituel : la sortie seule
+    assert dialog.choice == RideExport(tmp_path, "sortie", "fit")
+
+
+def paused_ride(session):
+    """30 s, pause de 10 min, 30 s."""
+    pedal(session, 30)
+    session.pause()
+    pedal(session, 30, start=1_759_480_000 + 630)
+
+
+def test_saving_without_pauses_writes_both_files(window):
+    asked = []
+    window.ask_ride_export = lambda parent, default, summary="", **kw: (
+        asked.append(kw) or RideExport(default.folder, default.name, "fit", strava_without_pauses=True))
+    paused_ride(window.session)
+    window.finish_button.click()
+    assert asked == [{"has_pauses": True}]
+    files = sorted(f.name for f in window.outbox.dir.glob("*.fit"))
+    assert len(files) == 2 and files[1] == files[0][:-4] + "_sans-pauses.fit"
+    assert list(window.outbox.entries()) == [files[0]]  # une seule sortie à envoyer
+    assert window.outbox.file_for(files[0], "strava").name == files[1]
+    assert "sans les pauses" in window.statusBar().currentMessage()
+
+
+def test_usual_save_after_a_pause_writes_the_ride_only(window):
+    paused_ride(window.session)
+    window.finish_button.click()
+    assert len(list(window.outbox.dir.glob("*.fit"))) == 1
+
+
+def test_no_pause_no_saving_without_pauses(window):
+    asked = []
+    window.ask_ride_export = lambda parent, default, summary="", **kw: asked.append(kw) or default
+    pedal(window.session, 30)
+    window.finish_button.click()
+    assert asked == [{}]
+
+
 def test_pc_stays_awake_during_a_ride(window):
     calls = []
     window.keep_awake._call = lambda flags: calls.append(flags) or 1

@@ -44,7 +44,7 @@ from ..bricks import BrickSyntaxError, parse_workout
 from ..devices import DeviceBook, SavedDevice, ant_ident
 from ..formats import FormatError, save_workout
 from ..formats.activity_export import write_ride
-from ..formats.fit_activity import activity_file_name
+from ..formats.fit_activity import activity_file_name, has_pauses
 from ..gears import VirtualGears
 from ..heart_zones import to_power
 from ..history import FILE_NAME as HISTORY_FILE, RideHistory
@@ -1190,8 +1190,11 @@ class MainWindow(QMainWindow):
             history.mark_records(summary)
         # Séance finie : « Continuer en mode libre » est proposé (la suite ira dans le même fichier).
         can_continue = isinstance(session, WorkoutSession) and session.state is State.FINISHED
-        choice = (self.ask_ride_export(self, default, summary, can_continue=True) if can_continue
-                  else self.ask_ride_export(self, default, summary))
+        # Avec une pause : « Enregistrer sans les pauses » (version pour Strava) est proposé.
+        options = {"can_continue": True} if can_continue else {}
+        if has_pauses(ride_points(session.samples)):
+            options["has_pauses"] = True
+        choice = self.ask_ride_export(self, default, summary, **options)
         if choice is None:
             return False
         if choice == CONTINUE:
@@ -1223,16 +1226,19 @@ class MainWindow(QMainWindow):
         title, description = ride_title(session)
         points = ride_points(session.samples)
         athlete = {"ftp": self.ftp, "hr_max": self._hr_max()}  # FTP, TSS, IF et FC max dans le .fit
+        # « Enregistrer sans les pauses » : la version sans pause va à côté du .fit envoyé (copie .fit
+        # du dossier des sorties pour un autre format).
+        options = dict(athlete, strava_without_pauses=export is not None and export.strava_without_pauses)
         while True:
             try:
                 if export is None:
                     path = self.outbox.add(points, title, description, **athlete)
                 elif export.fmt == "fit":
-                    path = self.outbox.add(points, title, description, dest=export.path, **athlete)
+                    path = self.outbox.add(points, title, description, dest=export.path, **options)
                 else:
                     export.path.parent.mkdir(parents=True, exist_ok=True)
                     path = write_ride(points, export.path)
-                    self.outbox.add(points, title, description, **athlete)
+                    self.outbox.add(points, title, description, **options)
                 break
             except (OSError, ValueError) as e:
                 where = export.path if export is not None else self.outbox.dir
@@ -1244,6 +1250,8 @@ class MainWindow(QMainWindow):
                     return False
         self._drop_rescue(session)
         shown = path.name if path.parent == self.outbox.dir.absolute() else str(path)
+        if options["strava_without_pauses"]:
+            shown += ", et sa version sans les pauses pour Strava"
         history = self.ride_history()
         if history is not None:
             summary = self.ride_summary(session)

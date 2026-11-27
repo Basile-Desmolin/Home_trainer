@@ -1,12 +1,13 @@
 """Fenêtre « Enregistrer la sortie » à la fin d'une sortie : son bilan, puis format, nom et dossier.
 
-« Enregistrer » écrit le fichier ; « Ne pas enregistrer » abandonne la sortie
-(après confirmation) ; « Annuler » ramène à la sortie, rien n'est perdu.
+« Enregistrer » écrit le fichier ; « Enregistrer sans les pauses » (sortie avec une pause) écrit
+aussi une version .fit sans les pauses, celle que reçoit Strava ; « Ne pas enregistrer » abandonne
+la sortie (après confirmation) ; « Annuler » ramène à la sortie, rien n'est perdu.
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from PySide6.QtWidgets import (QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFormLayout, QHBoxLayout,
@@ -26,6 +27,7 @@ class RideExport:
     folder: Path
     name: str  # sans extension
     fmt: str = "fit"
+    strava_without_pauses: bool = False  # « Enregistrer sans les pauses » : version sans pause pour Strava
 
     @property
     def path(self) -> Path:
@@ -44,7 +46,7 @@ def clean_name(text: str) -> str:
 
 class RideExportDialog(QDialog):
     def __init__(self, default: RideExport, summary: str | RideSummary = "",
-                 parent: QWidget | None = None, can_continue: bool = False) -> None:
+                 parent: QWidget | None = None, can_continue: bool = False, has_pauses: bool = False) -> None:
         super().__init__(parent)
         self.setWindowTitle("Enregistrer la sortie")
         self.setMinimumWidth(700)  # bilan sur 4 colonnes
@@ -84,6 +86,14 @@ class RideExportDialog(QDialog):
 
         buttons = QDialogButtonBox()
         self.save_button = buttons.addButton("Enregistrer", QDialogButtonBox.AcceptRole)
+        self.no_pause_button = None
+        if has_pauses:  # Strava compte une pause comme du déplacement : version sans pause pour lui
+            self.no_pause_button = buttons.addButton("Enregistrer sans les pauses", QDialogButtonBox.AcceptRole)
+            self.no_pause_button.setToolTip(
+                "Enregistre la sortie telle quelle et, à côté, une version .fit sans les pauses "
+                "(nom suivi de « _sans-pauses »), celle que reçoit Strava : sur un home trainer, "
+                "Strava compte la pause comme du temps de déplacement. Nolio reçoit la sortie telle quelle.")
+            self.no_pause_button.clicked.connect(lambda: self._save(strava_without_pauses=True))
         self.discard_button = buttons.addButton("Ne pas enregistrer", QDialogButtonBox.DestructiveRole)
         buttons.addButton("Annuler", QDialogButtonBox.RejectRole)
         self.continue_button = None
@@ -93,7 +103,7 @@ class RideExportDialog(QDialog):
                                             "seul fichier, au bouton « Terminer »")
             self.continue_button.clicked.connect(self._continue)
         self.save_button.setDefault(True)
-        self.save_button.clicked.connect(self._save)
+        self.save_button.clicked.connect(lambda: self._save())
         self.discard_button.clicked.connect(self._discard)
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)
@@ -107,18 +117,23 @@ class RideExportDialog(QDialog):
 
     def _update_hint(self) -> None:
         if self.format_box.currentData() == "fit":
-            self.hint.setText("Le .fit part aussi vers Strava / Nolio si un compte est connecté.")
+            text = "Le .fit part aussi vers Strava / Nolio si un compte est connecté."
         else:
-            self.hint.setText("Strava / Nolio reçoivent toujours un .fit : une copie .fit est gardée "
-                              "dans le dossier des sorties du profil et envoyée de là.")
+            text = ("Strava / Nolio reçoivent toujours un .fit : une copie .fit est gardée "
+                    "dans le dossier des sorties du profil et envoyée de là.")
+        if self.no_pause_button is not None:
+            text += ("\n« Enregistrer sans les pauses » : une version .fit sans les pauses est gardée à côté, "
+                     "et c'est elle que reçoit Strava (sur un home trainer, il compte une pause comme du "
+                     "temps de déplacement).")
+        self.hint.setText(text)
 
     def _browse(self) -> None:
         folder = QFileDialog.getExistingDirectory(self, "Dossier de sauvegarde", self.folder_edit.text())
         if folder:
             self.folder_edit.setText(folder)
 
-    def _save(self) -> None:
-        choice = self.current()
+    def _save(self, strava_without_pauses: bool = False) -> None:
+        choice = replace(self.current(), strava_without_pauses=strava_without_pauses)
         if not choice.name:
             QMessageBox.warning(self, "Nom manquant", "Donnez un nom au fichier.")
             return
@@ -144,10 +159,10 @@ class RideExportDialog(QDialog):
 
 
 def ask_ride_export(parent: QWidget | None, default: RideExport, summary: str | RideSummary = "",
-                    can_continue: bool = False) -> RideExport | str | None:
+                    can_continue: bool = False, has_pauses: bool = False) -> RideExport | str | None:
     """Fenêtre modale : un `RideExport`, `DISCARD`, `CONTINUE` (si `can_continue`), ou None si
-    l'utilisateur revient à la sortie."""
-    dialog = RideExportDialog(default, summary, parent, can_continue)
+    l'utilisateur revient à la sortie. `has_pauses` : bouton « Enregistrer sans les pauses »."""
+    dialog = RideExportDialog(default, summary, parent, can_continue, has_pauses)
     dialog.exec()
     return dialog.choice
 
