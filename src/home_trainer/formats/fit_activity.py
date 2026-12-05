@@ -19,7 +19,7 @@ from __future__ import annotations
 
 import os
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
 
@@ -150,6 +150,30 @@ def _durations(points: list[ActivityPoint]) -> list[float]:
             gap = p.at - prev.at
             gap = gap if gap > 0 else SAMPLE_S
         out.append(gap)
+    return out
+
+
+def has_pauses(points: list[ActivityPoint]) -> bool:
+    """La sortie contient au moins une pause (chronomètre arrêté plus de `PAUSE_GAP_S`)."""
+    points = sorted(points, key=lambda p: p.at)
+    return any(_is_pause(points[i - 1], p) for i, p in enumerate(points) if i)
+
+
+def without_pauses(points: list[ActivityPoint]) -> list[ActivityPoint]:
+    """Les mesures sans les pauses : après chaque pause, l'heure recule de la durée de la pause.
+
+    Pour Strava, qui compte tout le temps écoulé d'une sortie sans GPS comme du déplacement (il
+    ignore les arrêts du chronomètre du .fit) : sans pause, temps écoulé et temps de déplacement
+    valent le temps de pédalage. Seule l'heure change ; le chronomètre (`timer_s`), donc la distance,
+    la NP et le TSS, sont ceux de la sortie. La mesure qui suit une pause garde son écart avec la
+    précédente au chronomètre (`SAMPLE_S` sans chronomètre), comme dans le .fit d'origine."""
+    points = sorted(points, key=lambda p: p.at)
+    durations = _durations(points)
+    out, shift = [], 0.0
+    for i, p in enumerate(points):
+        if i and _is_pause(points[i - 1], p):
+            shift += p.at - points[i - 1].at - durations[i]
+        out.append(replace(p, at=p.at - shift) if shift else p)
     return out
 
 

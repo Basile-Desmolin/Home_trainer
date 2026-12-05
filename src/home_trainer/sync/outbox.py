@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Callable
 
 from ..config import config_dir
-from ..formats.fit_activity import ActivityPoint, activity_file_name, write_activity
+from ..formats.fit_activity import ActivityPoint, activity_file_name, has_pauses, without_pauses, write_activity
 from .accounts import SERVICES, AccountBook
 from .services import Service, open_service
 from .web import (CALLBACK_PORT, FileRejected, Http, SyncError, local_callback, parse_callback, urllib_http,
@@ -29,6 +29,7 @@ from .web import (CALLBACK_PORT, FileRejected, Http, SyncError, local_callback, 
 log = logging.getLogger(__name__)
 
 STATUS_FILE = "envois.json"
+NO_PAUSE_SUFFIX = "_sans-pauses"  # version d'une sortie sans ses pauses, pour Strava
 
 
 def default_dir() -> Path:
@@ -80,12 +81,17 @@ class Outbox:
     # --- sorties ---------------------------------------------------------
 
     def add(self, points: list[ActivityPoint], title: str, description: str = "",
-            dest: Path | str | None = None, ftp: float | None = None, hr_max: float | None = None) -> Path:
+            dest: Path | str | None = None, ftp: float | None = None, hr_max: float | None = None,
+            strava_without_pauses: bool = False) -> Path:
         """Enregistre la sortie en .fit et la met en attente d'envoi.
 
         Sans `dest`, le fichier prend un nom libre dans le dossier des sorties ; avec, il
         est écrit là (remplacé s'il existe) et envoyé depuis là. `ftp` et `hr_max` (profil) : FTP,
-        TSS, IF et FC max écrits dans le .fit."""
+        TSS, IF et FC max écrits dans le .fit.
+
+        `strava_without_pauses`, si la sortie a des pauses : une seconde version sans les pauses
+        (`without_pauses`) est écrite à côté (nom suivi de `NO_PAUSE_SUFFIX`) et c'est elle que reçoit
+        Strava ; les autres services reçoivent l'original. Ce n'est pas une sortie de plus dans la file."""
         start = min(p.at for p in points)
         if dest is None:
             self.dir.mkdir(parents=True, exist_ok=True)
@@ -99,15 +105,30 @@ class Outbox:
             path.parent.mkdir(parents=True, exist_ok=True)
             self.dir.mkdir(parents=True, exist_ok=True)  # pour envois.json
         write_activity(points, path, ftp=ftp, hr_max=hr_max)
-        # Hors du dossier des sorties, la clé est le chemin complet (dossier / chemin absolu = ce chemin).
-        key = path.name if path.parent == self.dir.absolute() else str(path)
+        # Nolio attend un identifiant unique par sortie : l'heure de départ convient.
+        entry = {"title": title, "description": description, "external_id": str(int(start)), "sent": {}}
+        if strava_without_pauses and has_pauses(points):
+            variant = path.with_name(f"{path.stem}{NO_PAUSE_SUFFIX}.fit")
+            write_activity(without_pauses(points), variant, ftp=ftp, hr_max=hr_max)
+            entry["files"] = {"strava": self._key(variant)}
         with self._lock:
             data = self._read()
-            # Nolio attend un identifiant unique par sortie : l'heure de départ convient.
-            data[key] = {"title": title, "description": description, "external_id": str(int(start)),
-                         "sent": {}}
+            data[self._key(path)] = entry
             self._write(data)
         return path
+
+    def _key(self, path: Path) -> str:
+        """Nom d'un fichier dans `envois.json` : son nom dans le dossier des sorties, sinon son chemin
+        complet (dossier / chemin absolu = ce chemin)."""
+        return path.name if path.parent == self.dir.absolute() else str(path)
+
+    def file_for(self, name: str, service: str) -> Path:
+        """Fichier à envoyer à `service` pour la sortie `name` : sa version propre à ce service
+        (Strava : sans les pauses) si elle existe dans l'entrée, sinon le fichier de la sortie.
+        Une entrée d'une version précédente, sans `files`, ou un champ invalide : le fichier de la sortie."""
+        files = self.entries().get(name, {}).get("files")
+        own = files.get(service) if isinstance(files, dict) else None
+        return self.dir / (own if isinstance(own, str) and own else name)
 
     def pending(self, services: list[str], retry_rejected: bool = False,
                 since: dict[str, float] | None = None) -> list[tuple[str, str]]:
@@ -136,7 +157,7 @@ class Outbox:
     def send(self, name: str, service: Service) -> SendReport:
         entry = self.entries().get(name, {})
         try:
-            result = service.upload(self.dir / name, entry.get("title") or Path(name).stem,
+            result = service.upload(self.file_for(name, service.key), entry.get("title") or Path(name).stem,
                                     entry.get("description", ""), entry.get("external_id") or Path(name).stem)
             report = SendReport(name, service.key, True, result.message, result.url)
         except FileRejected as e:
